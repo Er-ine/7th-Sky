@@ -1,0 +1,10 @@
+{
+  "appId": "com.seventhsky.restaurant",
+  "appName": "7th Sky Staff",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "https",
+    "iosScheme": "capacitor"
+  }
+}

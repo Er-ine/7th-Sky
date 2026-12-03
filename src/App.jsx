@@ -2,7 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import QRCode from 'qrcode';
 import { api } from './api.js';
+import { acknowledgeOwnerOrder, initializeMobileStaff, readPendingOwnerOrders, readSecureSession, registerStaffDevice, writeSecureSession } from './mobile.js';
 import { brandLogo, formatRupees, heroSlides, initialCategories, initialMenu, readStorage, uploadedMenuImageReplacements, writeStorage } from './data.js';
+
+const isStaffApp = () => Boolean(window.Capacitor?.isNativePlatform?.());
 
 const statusFlows = {
   'dine-in': ['Placed', 'Preparing', 'Ready', 'Delivered', 'Completed'],
@@ -232,6 +235,21 @@ function QrCodeImage({ value, label }) {
 function App() {
   const navigate = useNavigate();
   const location = useLocation();
+  useEffect(() => {
+    initializeMobileStaff().catch((error) => {
+      console.error('[push] Unable to initialize notifications; staff can continue using the app:', error);
+    });
+    if (isStaffApp()) {
+      readSecureSession().then((session) => {
+        if (session?.token) {
+          setUser(session);
+          registerStaffDevice().catch((error) => {
+            console.error('[push] Unable to register this staff device:', error);
+          });
+        }
+      }).catch(() => undefined);
+    }
+  }, []);
   const [menu, setMenu] = useState(loadMenu);
   const [cart, setCart] = useState(loadCart);
   const [tableCount, setTableCount] = useState(() => {
@@ -254,6 +272,7 @@ function App() {
   const [ordersError, setOrdersError] = useState('');
   const menuCategories = initialCategories;
   const [user, setUser] = useState(() => {
+    if (isStaffApp()) return null;
     const saved = readStorage('7sky-user', null);
     return saved?.token ? saved : null;
   });
@@ -276,7 +295,9 @@ function App() {
     writeStorage('7sky-menu', menu);
     writeStorage('7sky-menu-schema', 4);
   }, [menu]);
-  useEffect(() => writeStorage('7sky-user', user), [user]);
+  useEffect(() => {
+    if (!isStaffApp()) writeStorage('7sky-user', user);
+  }, [user]);
   useEffect(() => {
     const params = new URLSearchParams(location.search);
     if (!params.has('table')) return;
@@ -330,9 +351,30 @@ function App() {
     };
     load();
     const timer = window.setInterval(load, 4000);
+    let eventSource;
+    if (!isStaffApp()) {
+      eventSource = null;
+    } else {
+      const baseUrl = String(import.meta.env?.VITE_API_BASE_URL || '').replace(/\/$/, '');
+      eventSource = new EventSource(`${baseUrl}/api/staff/events?token=${encodeURIComponent(user.token)}`);
+      eventSource.addEventListener('orders', (event) => {
+        try {
+          const update = JSON.parse(event.data);
+          if (update?.order) {
+            setOrders((current) => {
+              const next = current.filter((order) => order.id !== update.order.id);
+              return [update.order, ...next];
+            });
+          }
+        } catch (error) {
+          console.error('Could not parse live order update.', error);
+        }
+      });
+    }
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      eventSource?.close();
     };
   }, [user?.token, user?.role]);
 
@@ -414,7 +456,10 @@ function App() {
     setCartPulse(true);
     cartPulseTimeout.current = window.setTimeout(() => setCartPulse(false), 520);
   };
-  const logout = () => setUser(null);
+  const logout = () => {
+    setUser(null);
+    writeSecureSession(null).catch(() => undefined);
+  };
   const isHome = location.pathname === '/';
   const isDashboard = location.pathname === '/kitchen' || location.pathname === '/owner';
   const isOperations = isDashboard || location.pathname === '/login/kitchen' || location.pathname === '/login/owner';
@@ -429,7 +474,12 @@ function App() {
     <>
       {siteHeader}
       <Routes>
-        <Route path="/" element={<Home menu={menu} onChoose={chooseOrderType} tableNotice={tableNotice} />} />
+        <Route
+          path="/"
+          element={isStaffApp()
+            ? <Navigate to="/staff" replace />
+            : <Home menu={menu} onChoose={chooseOrderType} tableNotice={tableNotice} />}
+        />
         <Route
           path="/menu"
           element={
@@ -476,26 +526,26 @@ function App() {
         <Route path="/confirmation/:orderId" element={<OrderStatusPage mode="confirmation" />} />
         <Route path="/order/:orderId" element={<OrderStatusPage mode="track" />} />
         <Route path="/track" element={<TrackLookupPage />} />
-        <Route
-          path="/login/:role"
-          element={<LoginPage setUser={setUser} />}
-        />
-        <Route
-          path="/kitchen"
-          element={
-            <ProtectedRoute user={user} role="kitchen">
-              <KitchenPage orders={orders} setOrders={setOrders} token={user?.token} error={ordersError} />
-            </ProtectedRoute>
-          }
-        />
-        <Route
-          path="/owner"
-          element={
-            <ProtectedRoute user={user} role="owner">
-              <OwnerPage orders={orders} error={ordersError} menu={menu} setMenu={setMenu} categories={menuCategories} tableCount={tableCount} setTableCount={setTableCount} />
-            </ProtectedRoute>
-          }
-        />
+        {isStaffApp() && <>
+          <Route path="/login/:role" element={<LoginPage setUser={setUser} />} />
+          <Route
+            path="/kitchen"
+            element={
+              <ProtectedRoute user={user} role="kitchen">
+                <KitchenPage orders={orders} setOrders={setOrders} token={user?.token} error={ordersError} />
+              </ProtectedRoute>
+            }
+          />
+          <Route
+            path="/owner"
+            element={
+              <ProtectedRoute user={user} role="owner">
+                <OwnerPage orders={orders} error={ordersError} menu={menu} setMenu={setMenu} categories={menuCategories} tableCount={tableCount} setTableCount={setTableCount} />
+              </ProtectedRoute>
+            }
+          />
+          <Route path="/staff" element={<StaffRoleEntry user={user} />} />
+        </>}
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
       {siteFooter}
@@ -534,11 +584,9 @@ function DashboardHeader(props) {
 }
 
 function Header({ itemCount, user, onLogout, table, variant, cartPulse }) {
-  const [loginOpen, setLoginOpen] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const location = useLocation();
   useEffect(() => {
-    setLoginOpen(false);
     setMobileOpen(false);
   }, [location.pathname, location.hash]);
 
@@ -559,25 +607,7 @@ function Header({ itemCount, user, onLogout, table, variant, cartPulse }) {
           <Link to="/track">Track order</Link>
           <Link className={`nav-cart${cartPulse ? ' cart-wiggle' : ''}`} to="/cart">Cart <span>{itemCount}</span></Link>
         </nav>
-        <div className="login-wrap">
-          {user ? (
-            <div className="signed-in">
-              <Link to={user.role === 'owner' ? '/owner' : '/kitchen'}>{user.role === 'owner' ? 'Owner desk' : 'The Kitchen'}</Link>
-              <button className="login-button" onClick={onLogout}>Log out</button>
-            </div>
-          ) : (
-            <>
-              <button className="login-button" onClick={() => setLoginOpen((open) => !open)} aria-expanded={loginOpen}>Login <ChevronIcon /></button>
-              {loginOpen && (
-                <div className="login-menu">
-                  <span className="eyebrow">TEAM ACCESS</span>
-                  <Link to="/login/kitchen">The Kitchen login <ArrowIcon /></Link>
-                  <Link to="/login/owner">Owner login <ArrowIcon /></Link>
-                </div>
-              )}
-            </>
-          )}
-        </div>
+        <div className="login-wrap" aria-hidden="true" />
       </div>
     </header>
   );
@@ -1207,6 +1237,11 @@ function TrackLookupPage() {
   );
 }
 
+function StaffRoleEntry({ user }) {
+  if (!user?.token) return <Navigate to="/login/kitchen" replace />;
+  return <Navigate to={user.role === 'owner' ? '/owner' : '/kitchen'} replace />;
+}
+
 function ProtectedRoute({ user, role, children }) {
   const location = useLocation();
   if (!user || user.role !== role) return <Navigate to={`/login/${role}`} replace state={{ from: location.pathname }} />;
@@ -1244,6 +1279,10 @@ function LoginPage({ setUser }) {
     try {
       const session = await api('/api/login', { method: 'POST', body: { username: username.trim(), password, role } });
       setUser({ username: session.username, role: session.role, token: session.token });
+      await writeSecureSession({ username: session.username, role: session.role, token: session.token }).catch(() => undefined);
+      registerStaffDevice().catch((error) => {
+        console.error('[push] Unable to register this staff device:', error);
+      });
       navigate(role === 'owner' ? '/owner' : '/kitchen', { replace: true });
     } catch (loginError) {
       setError(loginError.message);
@@ -1349,6 +1388,31 @@ function OrdersTable({ orders, onStatusChange }) {
 
 function OwnerPage({ orders, error, menu, setMenu, categories, tableCount, setTableCount }) {
   const [tab, setTab] = useState('Overview');
+  const [pendingAlarms, setPendingAlarms] = useState([]);
+  const [alarmActionError, setAlarmActionError] = useState('');
+  useEffect(() => {
+    if (!isStaffApp()) return undefined;
+    let active = true;
+    const loadPending = () => readPendingOwnerOrders().then((pending) => {
+      if (active) setPendingAlarms(pending);
+    }).catch(() => undefined);
+    loadPending();
+    const timer = window.setInterval(loadPending, 1500);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+  const stopAlarm = async (orderId) => {
+    try {
+      const pending = await acknowledgeOwnerOrder(orderId);
+      setPendingAlarms(pending);
+      setAlarmActionError('');
+    } catch (actionError) {
+      console.error('[alarm] Unable to acknowledge owner order alarm:', actionError);
+      setAlarmActionError('Unable to stop the alarm. Please try again or use STOP on its notification.');
+    }
+  };
   const [statusFilter, setStatusFilter] = useState('All');
   const [dateFilter, setDateFilter] = useState('All time');
   const [editing, setEditing] = useState(null);
@@ -1390,6 +1454,14 @@ function OwnerPage({ orders, error, menu, setMenu, categories, tableCount, setTa
   return (
     <main className="page-shell dashboard-page owner-page">
       <div className="dashboard-heading"><div><span className="eyebrow">7TH SKY · OWNER PORTAL</span><h1>Restaurant <em>overview.</em></h1><p>Orders, menu and table setup.</p></div><span className="device-pill">LIVE</span></div>
+      {pendingAlarms.map((order) => (
+        <section className="owner-panel" role="alert" key={order.id}>
+          <span className="eyebrow">NEW ORDER ALARM</span>
+          <h2>{order.orderNumber}</h2>
+          <button type="button" className="button button-dark" onClick={() => stopAlarm(order.id)}>STOP / ACKNOWLEDGE</button>
+        </section>
+      ))}
+      {alarmActionError && <p className="form-error" role="alert">{alarmActionError}</p>}
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="tabs owner-tabs" role="tablist">
         {['Overview', 'Orders', 'Menu', 'Tables & QR'].map((item) => <button key={item} role="tab" aria-selected={tab === item} className={tab === item ? 'active' : ''} onClick={() => setTab(item)}>{item}</button>)}

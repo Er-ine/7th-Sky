@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">7th Sky Staff</string>
+    <string name="title_activity_main">7th Sky Staff</string>
+    <string name="package_name">com.seventhsky.restaurant</string>
+    <string name="custom_url_scheme">com.seventhsky.restaurant</string>
+</resources>

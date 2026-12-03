@@ -1,7 +1,8 @@
 export async function api(path, { method = 'GET', body, token } = {}) {
+  const baseUrl = String(import.meta.env?.VITE_API_BASE_URL || '').replace(/\/$/, '');
   let response;
   try {
-    response = await fetch(path, {
+    response = await fetch(`${baseUrl}${path}`, {
       method,
       headers: {
         ...(body ? { 'Content-Type': 'application/json' } : {}),

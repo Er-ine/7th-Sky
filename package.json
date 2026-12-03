@@ -9,11 +9,22 @@
     "build": "vite build",
     "preview": "vite preview",
     "start": "node server/index.js",
-    "notify:test": "node server/notify-test.js"
+    "notify:test": "node server/notify-test.js",
+    "cap:add:android": "npx cap add android",
+    "cap:add:ios": "npx cap add ios",
+    "cap:sync": "npm run build && npx cap sync",
+    "android:open": "npx cap open android",
+    "ios:open": "npx cap open ios"
   },
   "dependencies": {
+    "@capacitor/android": "^7.4.4",
+    "@capacitor/core": "^7.4.4",
+    "@capacitor/ios": "^7.4.4",
+    "@capacitor/push-notifications": "^7.0.3",
+    "@capacitor/preferences": "^7.0.2",
     "better-sqlite3": "^12.2.0",
     "express": "^4.21.2",
+    "firebase-admin": "^13.6.0",
     "nodemailer": "^7.0.13",
     "qrcode": "^1.5.4",
     "react": "^19.0.0",
@@ -21,6 +32,7 @@
     "react-router-dom": "^7.1.5"
   },
   "devDependencies": {
+    "@capacitor/cli": "^7.4.4",
     "@vitejs/plugin-react": "^4.3.4",
     "concurrently": "^9.1.2",
     "vite": "^6.0.7"

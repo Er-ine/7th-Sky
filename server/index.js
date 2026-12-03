@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { initialMenu } from '../src/data.js';
 import { notificationStatus, notifyNewOrder } from './notify.js';
 
 // Load .env (Node 20.12+/22+); the server still runs with defaults if there is no .env file.
@@ -59,6 +60,42 @@ const db = new Database(process.env.DB_PATH || path.join(dataDir, 'orders-live.d
 db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
 db.exec(`
+  CREATE TABLE IF NOT EXISTS push_devices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL,
+    role TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    token TEXT NOT NULL UNIQUE,
+    acknowledged_orders TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS notification_deliveries (
+    order_id TEXT NOT NULL,
+    device_token TEXT NOT NULL,
+    role TEXT NOT NULL,
+    delivered_at TEXT NOT NULL,
+    PRIMARY KEY (order_id, device_token)
+  );
+  CREATE TABLE IF NOT EXISTS notification_delivery_events (
+    order_id TEXT NOT NULL,
+    device_token TEXT NOT NULL,
+    event_key TEXT NOT NULL,
+    delivered_at TEXT NOT NULL,
+    PRIMARY KEY (order_id, device_token, event_key)
+  );
+  CREATE TABLE IF NOT EXISTS menu_items (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL,
+    price INTEGER NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    image TEXT NOT NULL DEFAULT '',
+    available INTEGER NOT NULL DEFAULT 1
+  );
+  CREATE TABLE IF NOT EXISTS business_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS orders (
     id TEXT PRIMARY KEY,
     checkout_attempt_id TEXT UNIQUE,
@@ -88,6 +125,17 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_orders_created ON orders(created_at);
 `);
 
+if (db.prepare('SELECT COUNT(*) AS count FROM menu_items').get().count === 0) {
+  const seedMenu = db.prepare(`
+    INSERT INTO menu_items (id, name, category, price, description, image, available)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+  `);
+  const seed = db.transaction((items) => items.forEach((item) => seedMenu.run(
+    item.id, item.name, item.category, item.price, item.description, item.image, item.available ? 1 : 0,
+  )));
+  seed(initialMenu);
+}
+
 const insertOrder = db.prepare(`
   INSERT INTO orders (id, checkout_attempt_id, order_type, table_number, customer_name, phone, delivery_address,
     instructions, payment_method, payment_status, status, subtotal, created_at, updated_at)
@@ -102,6 +150,14 @@ const selectOrderByAttempt = db.prepare('SELECT * FROM orders WHERE checkout_att
 const selectAllOrders = db.prepare('SELECT * FROM orders ORDER BY created_at DESC');
 const selectItems = db.prepare('SELECT * FROM order_items WHERE order_id = ? ORDER BY id');
 const updateStatus = db.prepare('UPDATE orders SET status = ?, updated_at = ? WHERE id = ?');
+const upsertDevice = db.prepare(`
+  INSERT INTO push_devices (username, role, platform, token, acknowledged_orders, updated_at)
+  VALUES (?, ?, ?, ?, '', ?)
+  ON CONFLICT(token) DO UPDATE SET username=excluded.username, role=excluded.role,
+    platform=excluded.platform, updated_at=excluded.updated_at
+`);
+const deleteDevice = db.prepare('DELETE FROM push_devices WHERE token = ?');
+const listDevices = db.prepare('SELECT token, role, platform FROM push_devices WHERE role = ?');
 
 const createOrderTx = db.transaction((order, items) => {
   insertOrder.run(order);
@@ -137,6 +193,103 @@ function shapeOrder(row, { includePrivate }) {
     order.checkoutAttemptId = row.checkout_attempt_id || '';
   }
   return order;
+}
+
+async function notifyRegisteredDevices(order, eventType) {
+  const serviceAccount = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  const applicationCredentials = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+  if (!serviceAccount && !applicationCredentials) {
+    if (listDevices.all('owner').length || listDevices.all('kitchen').length) {
+      console.warn('[fcm] Registered devices are waiting for Firebase Admin credentials.');
+    }
+    return;
+  }
+
+  let admin;
+  try {
+    admin = (await import('firebase-admin')).default;
+  } catch (error) {
+    console.error('[fcm] Could not load Firebase Admin SDK:', error.message);
+    return;
+  }
+  if (!admin.apps.length) {
+    admin.initializeApp({
+      credential: serviceAccount
+        ? admin.credential.cert(JSON.parse(serviceAccount))
+        : admin.credential.applicationDefault(),
+      ...(process.env.FIREBASE_PROJECT_ID ? { projectId: process.env.FIREBASE_PROJECT_ID } : {}),
+    });
+  }
+  const roles = ['owner', 'kitchen'];
+  const eventKey = eventType === 'created' ? 'created' : `status:${order.status}`;
+  for (const role of roles) {
+    const devices = listDevices.all(role);
+    for (const device of devices) {
+      if (device.platform !== 'android') {
+        console.warn('[fcm] Skipping iOS device token: the current Capacitor plugin returns an APNs token, not an FCM registration token.');
+        continue;
+      }
+      const inserted = db.prepare(`
+        INSERT OR IGNORE INTO notification_delivery_events (order_id, device_token, event_key, delivered_at)
+        VALUES (?, ?, ?, ?)
+      `).run(order.id, device.token, eventKey, new Date().toISOString());
+      if (inserted.changes !== 1) continue;
+      const title = eventType === 'created' ? 'New 7th Sky order' : 'Order status updated';
+      const body = eventType === 'created'
+        ? `${order.orderNumber} - ${order.orderType} - ₹${order.subtotal}`
+        : `${order.orderNumber} is now ${order.status}`;
+      const ownerAlarm = role === 'owner' && eventType === 'created';
+      const message = {
+        token: device.token,
+        data: {
+          orderId: String(order.id),
+          orderNumber: String(order.orderNumber),
+          status: String(order.status),
+          eventType,
+          alarm: ownerAlarm ? 'repeat' : 'none',
+        },
+        android: {
+          priority: 'high',
+          ...(!ownerAlarm ? {
+            notification: { channelId: '7th-sky-orders', title, body, sound: 'default' },
+          } : {}),
+        },
+        apns: {
+          headers: { 'apns-priority': '10' },
+          payload: { aps: { alert: { title, body }, sound: 'default', 'content-available': 1 } },
+        },
+      };
+
+      let delivered = false;
+      for (let attempt = 0; attempt < 3 && !delivered; attempt += 1) {
+        try {
+          await admin.messaging().send(message);
+          delivered = true;
+        } catch (error) {
+          const invalidToken = [
+            'messaging/invalid-registration-token',
+            'messaging/registration-token-not-registered',
+          ].includes(error.code);
+          if (invalidToken) {
+            deleteDevice.run(device.token);
+            console.warn(`[fcm] Removed an invalid ${role} device token.`);
+            break;
+          }
+          if (attempt === 2) {
+            console.error(`[fcm] ${role} token delivery failed after retries:`, error.message);
+          } else {
+            await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+          }
+        }
+      }
+      if (!delivered) {
+        db.prepare(`
+          DELETE FROM notification_delivery_events
+          WHERE order_id = ? AND device_token = ? AND event_key = ?
+        `).run(order.id, device.token, eventKey);
+      }
+    }
+  }
 }
 
 function newOrderId() {
@@ -177,7 +330,8 @@ function readToken(token) {
 function requireRole(...roles) {
   return (req, res, next) => {
     const header = req.get('authorization') || '';
-    const session = readToken(header.startsWith('Bearer ') ? header.slice(7) : '');
+    const bearer = header.startsWith('Bearer ') ? header.slice(7) : '';
+    const session = readToken(bearer || String(req.query.token || ''));
     if (!session || !roles.includes(session.role)) {
       res.status(401).json({ error: 'Please sign in again.' });
       return;
@@ -207,6 +361,13 @@ const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '100kb' }));
 
+const orderSubscribers = new Set();
+
+function publishOrderEvent(type, order) {
+  const payload = `event: orders\ndata: ${JSON.stringify({ type, order })}\n\n`;
+  for (const subscriber of orderSubscribers) subscriber.write(payload);
+}
+
 const route = (handler) => (req, res, next) => {
   try {
     handler(req, res, next);
@@ -218,6 +379,19 @@ const route = (handler) => (req, res, next) => {
 app.get('/api/health', route((req, res) => {
   const { count } = db.prepare('SELECT COUNT(*) AS count FROM orders').get();
   res.json({ ok: true, orders: count });
+}));
+
+app.get('/api/staff/events', requireRole('kitchen', 'owner'), route((req, res) => {
+  res.status(200);
+  res.set({
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+  });
+  res.flushHeaders?.();
+  res.write(': connected\n\n');
+  orderSubscribers.add(res);
+  req.on('close', () => orderSubscribers.delete(res));
 }));
 
 app.post('/api/login', route((req, res) => {
@@ -233,6 +407,23 @@ app.post('/api/login', route((req, res) => {
     return;
   }
   res.json({ username: account.username, role, token: createToken(role, account.username) });
+}));
+
+app.post('/api/staff/devices', requireRole('kitchen', 'owner'), route((req, res) => {
+  const token = String(req.body?.token || '').trim().slice(0, 4096);
+  const platform = String(req.body?.platform || '').trim().slice(0, 20);
+  if (!token || !['android', 'ios'].includes(platform)) {
+    res.status(400).json({ error: 'A valid device token and platform are required.' });
+    return;
+  }
+  upsertDevice.run(req.session.username, req.session.role, platform, token, new Date().toISOString());
+  res.status(204).end();
+}));
+
+app.delete('/api/staff/devices', requireRole('kitchen', 'owner'), route((req, res) => {
+  const token = String(req.body?.token || '').trim();
+  if (token) deleteDevice.run(token);
+  res.status(204).end();
 }));
 
 app.post('/api/orders', route((req, res) => {
@@ -322,12 +513,62 @@ app.post('/api/orders', route((req, res) => {
   };
   createOrderTx(order, items);
   const created = shapeOrder(selectOrder.get(order.id), { includePrivate: true });
+  publishOrderEvent('created', created);
   notifyNewOrder(created).catch((error) => console.error('[notify] unexpected error:', error));
+  notifyRegisteredDevices(created, 'created').catch((error) => console.error('[fcm] unexpected error:', error));
   res.status(201).json(created);
 }));
 
 app.get('/api/orders', requireRole('kitchen', 'owner'), route((req, res) => {
   res.json(selectAllOrders.all().map((row) => shapeOrder(row, { includePrivate: true })));
+}));
+
+app.get('/api/menu', route((req, res) => {
+  res.json(db.prepare('SELECT id, name, category, price, description, image, available FROM menu_items').all().map((item) => ({
+    ...item,
+    available: Boolean(item.available),
+  })));
+}));
+
+app.post('/api/menu', requireRole('owner'), route((req, res) => {
+  const body = req.body || {};
+  const id = String(body.id || '').trim().slice(0, 80);
+  if (!id || !String(body.name || '').trim() || !String(body.category || '').trim() || !(Number(body.price) > 0)) {
+    res.status(400).json({ error: 'A valid menu item is required.' });
+    return;
+  }
+  db.prepare(`
+    INSERT INTO menu_items (id, name, category, price, description, image, available)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET name=excluded.name, category=excluded.category, price=excluded.price,
+      description=excluded.description, image=excluded.image, available=excluded.available
+  `).run(id, String(body.name).trim(), String(body.category).trim(), Math.round(Number(body.price)),
+    String(body.description || '').trim(), String(body.image || '').trim(), body.available === false ? 0 : 1);
+  res.status(201).json(db.prepare('SELECT * FROM menu_items WHERE id = ?').get(id));
+}));
+
+app.delete('/api/menu/:id', requireRole('owner'), route((req, res) => {
+  const deleted = db.prepare('DELETE FROM menu_items WHERE id = ?').run(String(req.params.id)).changes;
+  if (!deleted) {
+    res.status(404).json({ error: 'Menu item not found.' });
+    return;
+  }
+  res.status(204).end();
+}));
+
+app.get('/api/settings/tables', requireRole('owner'), route((req, res) => {
+  const count = db.prepare("SELECT value FROM business_settings WHERE key = 'table_count'").get();
+  res.json({ tableCount: count ? Number(count.value) : 50 });
+}));
+
+app.put('/api/settings/tables', requireRole('owner'), route((req, res) => {
+  const tableCount = Number(req.body?.tableCount);
+  if (!Number.isInteger(tableCount) || tableCount < 1 || tableCount > 50) {
+    res.status(400).json({ error: 'Table count must be from 1 to 50.' });
+    return;
+  }
+  db.prepare("INSERT INTO business_settings (key, value) VALUES ('table_count', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(String(tableCount));
+  res.json({ tableCount });
 }));
 
 app.get('/api/orders/:id', route((req, res) => {
@@ -350,8 +591,21 @@ app.patch('/api/orders/:id/status', requireRole('kitchen'), route((req, res) => 
     res.status(400).json({ error: `“${status}” is not a valid status for a ${row.order_type} order.` });
     return;
   }
+  const currentIndex = statusFlows[row.order_type].indexOf(row.status);
+  const requestedIndex = statusFlows[row.order_type].indexOf(status);
+  if (requestedIndex < currentIndex) {
+    res.status(409).json({ error: 'An order status cannot move backwards.' });
+    return;
+  }
+  if (requestedIndex !== currentIndex && requestedIndex !== currentIndex + 1) {
+    res.status(409).json({ error: 'Statuses must move in the existing workflow order.' });
+    return;
+  }
   updateStatus.run(status, new Date().toISOString(), row.id);
-  res.json(shapeOrder(selectOrder.get(row.id), { includePrivate: true }));
+  const updated = shapeOrder(selectOrder.get(row.id), { includePrivate: true });
+  publishOrderEvent('updated', updated);
+  notifyRegisteredDevices(updated, 'status').catch((error) => console.error('[fcm] unexpected error:', error));
+  res.json(updated);
 }));
 
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found.' }));

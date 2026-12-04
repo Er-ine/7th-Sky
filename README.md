@@ -66,10 +66,14 @@ Android:
   remains usable; Android push registration is not attempted. The file is ignored by Git.
 - Open the project in Android Studio and run on a physical or emulator device.
 - Android 13+ notification permission is requested before push registration. Owner new-order
-  alerts use a foreground audio service with a STOP / ACKNOWLEDGE action. Android notification
-  permission must be allowed for the foreground alert notification to be visible. Battery Saver
-  and manufacturer background controls can still delay or stop delivery; on Vivo/Funtouch OS,
-  allow background/autostart operation for the app and exclude it from battery optimization.
+  alerts use a foreground media-playback service and a bundled looping alarm sound. Both the
+  ongoing notification's STOP ALARM action and the Owner dashboard's STOP ALARM button stop the
+  same service and acknowledge all currently pending orders. Pending order alerts are restored
+  when the app is opened again. Android notification permission must be allowed for the foreground
+  alert notification to be visible. Battery Saver and manufacturer background controls can still
+  delay or stop delivery; on Vivo/Funtouch OS, allow background/autostart operation for the app.
+  No boot receiver is installed. A pending order alarm is resumed when the Owner opens the app
+  after a reboot; a new FCM order can also start a fresh alert when Android allows it.
 
 iOS:
 
@@ -98,6 +102,11 @@ Firebase:
   Create/download the Admin SDK service-account key in Google Cloud IAM for the same Firebase
   project; keep it in your deployment secret store or outside the repository. `FIREBASE_PROJECT_ID`
   may be set to pin the Admin SDK project.
+- For Render, open the 7th-Sky web service's **Environment** settings and add
+  `FIREBASE_SERVICE_ACCOUNT_JSON` as a secret containing the service-account JSON (or use a securely
+  mounted file with `GOOGLE_APPLICATION_CREDENTIALS`). Set `FIREBASE_PROJECT_ID` to the matching
+  Firebase project ID if needed, save, and redeploy. Never paste the private key into chat, the
+  Android config, or a frontend environment variable.
 - Never put service-account JSON/private keys in the web bundle or commit them to the repository.
 - Android Owner and Kitchen devices register their FCM token through the authenticated
   `POST /api/staff/devices` endpoint. Order creation and status updates continue to work if FCM
@@ -108,4 +117,5 @@ Backend configuration:
 - Copy `.env.example` to `.env` and replace every placeholder secret/password.
 - `SESSION_SECRET` protects staff bearer sessions.
 - Keep `DATA_DIR` or `DB_PATH` pointed at persistent storage on Render.
-- `VITE_API_BASE_URL` must point to the deployed API when running the app remotely.
+- `VITE_API_BASE_URL` defaults to the production API, `https://seventh-sky.onrender.com`. Keep it
+  pointed at that backend for the Android build; the client value is a public API URL, not a secret.

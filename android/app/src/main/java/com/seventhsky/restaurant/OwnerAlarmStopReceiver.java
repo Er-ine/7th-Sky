@@ -8,15 +8,10 @@ import android.util.Log;
 public class OwnerAlarmStopReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
-        String orderId = intent == null ? null : intent.getStringExtra("orderId");
-        if (orderId == null || orderId.isEmpty()) {
-            Log.e("OwnerAlarmStopReceiver", "STOP action did not include an order ID.");
-            return;
-        }
         try {
-            OwnerAlarmService.acknowledgeOrder(context, orderId);
+            OwnerAlarmService.acknowledgeAllOrders(context);
         } catch (Exception error) {
-            Log.e("OwnerAlarmStopReceiver", "Unable to acknowledge owner order alarm.", error);
+            Log.e("OwnerAlarmStopReceiver", "Unable to stop and acknowledge owner order alarms.", error);
         }
     }
 }

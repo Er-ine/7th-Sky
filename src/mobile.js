@@ -5,9 +5,17 @@ import { api } from './api.js';
 
 const OwnerAlarm = registerPlugin('OwnerAlarm');
 const deviceTokenKey = '7sky-staff-device-token';
+const previousDeviceTokenKey = '7sky-staff-previous-device-token';
 let pushListenersRegistered = false;
 
 const pendingKey = '7sky-owner-pending-orders';
+
+function dispatchOrderOpen(data) {
+  if (!data?.orderId || !['owner', 'kitchen'].includes(data.role)) return;
+  window.dispatchEvent(new CustomEvent('7sky:open-order', {
+    detail: { orderId: data.orderId, role: data.role },
+  }));
+}
 
 export async function readSecureSession() {
   const saved = await Preferences.get({ key: '7sky-secure-session' });
@@ -42,22 +50,9 @@ export async function addPendingOwnerOrder(order) {
   return pending;
 }
 
-export async function acknowledgeOwnerOrder(orderId) {
-  if (Capacitor.getPlatform() === 'android') {
-    await OwnerAlarm.acknowledgeOrder({ orderId });
-    return readPendingOwnerOrders();
-  }
-
-  const result = await Preferences.get({ key: pendingKey });
-  let pending = [];
-  try {
-    pending = result.value ? JSON.parse(result.value) : [];
-  } catch {
-    pending = [];
-  }
-  pending = pending.filter((item) => item.id !== orderId);
-  await Preferences.set({ key: pendingKey, value: JSON.stringify(pending) });
-  return pending;
+export async function stopOwnerAlarm() {
+  if (Capacitor.getPlatform() === 'android') await OwnerAlarm.stop();
+  return readPendingOwnerOrders();
 }
 
 export async function readPendingOwnerOrders() {
@@ -88,9 +83,10 @@ export async function registerStaffDevice() {
     return;
   }
 
-  const [session, savedToken] = await Promise.all([
+  const [session, savedToken, previousToken] = await Promise.all([
     readSecureSession(),
     Preferences.get({ key: deviceTokenKey }),
+    Preferences.get({ key: previousDeviceTokenKey }),
   ]);
   if (!session?.token || !savedToken.value) return;
 
@@ -99,8 +95,13 @@ export async function registerStaffDevice() {
       await api('/api/staff/devices', {
         method: 'POST',
         token: session.token,
-        body: { token: savedToken.value, platform },
+        body: {
+          token: savedToken.value,
+          platform,
+          ...(previousToken.value ? { previousToken: previousToken.value } : {}),
+        },
       });
+      if (previousToken.value) await Preferences.remove({ key: previousDeviceTokenKey });
       return;
     } catch (error) {
       if (attempt === 2 || (error.status >= 400 && error.status < 500)) throw error;
@@ -112,38 +113,18 @@ export async function registerStaffDevice() {
 export async function initializeMobileStaff() {
   const platform = Capacitor.getPlatform();
   if (!Capacitor.isNativePlatform() || !['android', 'ios'].includes(platform)) return;
-
-  if (platform === 'android') {
-    const firebaseResult = await OwnerAlarm.isFirebaseConfigured();
-    if (!firebaseResult?.configured) {
-      console.warn('[push] Android push registration skipped: add the Firebase Android configuration at android/app/google-services.json.');
-      return;
-    }
-    await PushNotifications.createChannel({
-      id: '7th-sky-orders',
-      name: '7th Sky order updates',
-      description: 'Order status updates',
-      importance: 5,
-      vibration: true,
-      sound: 'default',
-    }).catch((error) => {
-      console.error('[push] Could not create the order-update notification channel:', error);
-    });
-  }
-
-  const permissions = await PushNotifications.checkPermissions();
-  if (permissions.receive !== 'granted') {
-    const requested = await PushNotifications.requestPermissions();
-    if (requested.receive !== 'granted') {
-      console.warn('[push] Notification permission was not granted; staff can continue using the app.');
-      return;
-    }
+  if (platform === 'ios') {
+    console.warn('[push] iOS currently supplies an APNs token, not an FCM token; backend registration requires an iOS Firebase Messaging token.');
+    return;
   }
 
   if (!pushListenersRegistered) {
-    pushListenersRegistered = true;
     await PushNotifications.addListener('registration', async (event) => {
       try {
+        const previous = await Preferences.get({ key: deviceTokenKey });
+        if (previous.value && previous.value !== event.value) {
+          await Preferences.set({ key: previousDeviceTokenKey, value: previous.value });
+        }
         await Preferences.set({ key: deviceTokenKey, value: event.value });
         await registerStaffDevice();
       } catch (error) {
@@ -155,26 +136,61 @@ export async function initializeMobileStaff() {
     });
     await PushNotifications.addListener('pushNotificationReceived', (event) => {
       const data = event.notification?.data || {};
-      if (data.eventType === 'created' && data.orderId && data.alarm === 'repeat') {
-        const order = {
-          id: data.orderId,
+      if (data.recipientRole === 'owner'
+          && data.eventType === 'created'
+          && data.orderId
+          && data.alarm === 'repeat') {
+        OwnerAlarm.start({
+          orderId: data.orderId,
           orderNumber: data.orderNumber || data.orderId,
-          status: data.status || 'Placed',
-        };
-        addPendingOwnerOrder(order).then(() => {
-          if (platform === 'android') {
-            return OwnerAlarm.start({
-              orderId: order.id,
-              orderNumber: order.orderNumber,
-            });
-          }
-          return undefined;
+          orderAmount: data.orderAmount || '',
+          orderType: data.orderType || '',
         }).catch((error) => {
           console.error('[alarm] Unable to persist or start owner order alarm:', error);
         });
       }
     });
+    await OwnerAlarm.addListener('orderNotificationActionPerformed', (data) => {
+      dispatchOrderOpen(data);
+    });
+    pushListenersRegistered = true;
   }
+
+  const firebaseResult = await OwnerAlarm.isFirebaseConfigured();
+  if (firebaseResult?.configured) {
+    await PushNotifications.createChannel({
+      id: '7th-sky-orders',
+      name: '7th Sky order updates',
+      description: 'Order status updates',
+      importance: 5,
+      vibration: true,
+      sound: 'default',
+    }).catch((error) => {
+      console.error('[push] Could not create the order-update notification channel:', error);
+    });
+  } else {
+    console.warn('[push] Android push registration skipped: add the Firebase Android configuration at android/app/google-services.json.');
+  }
+
+  const permissions = await PushNotifications.checkPermissions();
+  let notificationsAllowed = permissions.receive === 'granted';
+  if (!notificationsAllowed) {
+    const requested = await PushNotifications.requestPermissions();
+    notificationsAllowed = requested.receive === 'granted';
+    if (!notificationsAllowed) {
+      console.warn('[push] Notification permission was not granted; staff can continue using the app.');
+    }
+  }
+
+  try {
+    const launchOrder = await OwnerAlarm.getLaunchOrder();
+    dispatchOrderOpen(launchOrder);
+    await OwnerAlarm.resumePendingAlarm();
+  } catch (error) {
+    console.error('[alarm] Unable to restore the pending owner alarm or notification route:', error);
+  }
+
+  if (!firebaseResult?.configured || !notificationsAllowed) return;
 
   try {
     await PushNotifications.register();

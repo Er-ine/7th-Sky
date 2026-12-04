@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import QRCode from 'qrcode';
 import { api } from './api.js';
-import { acknowledgeOwnerOrder, chooseOwnerAlarmRingtone, initializeMobileStaff, readPendingOwnerOrders, readSecureSession, registerStaffDevice, writeSecureSession } from './mobile.js';
+import { chooseOwnerAlarmRingtone, initializeMobileStaff, readPendingOwnerOrders, readSecureSession, registerStaffDevice, stopOwnerAlarm, writeSecureSession } from './mobile.js';
 import { brandLogo, formatRupees, heroSlides, initialCategories, initialMenu, readStorage, uploadedMenuImageReplacements, writeStorage } from './data.js';
 
 const isStaffApp = () => Boolean(window.Capacitor?.isNativePlatform?.());
@@ -244,6 +244,15 @@ function QrCodeImage({ value, label }) {
 function App() {
   const navigate = useNavigate();
   const location = useLocation();
+  useEffect(() => {
+    const openOrder = (event) => {
+      const { orderId, role } = event.detail || {};
+      if (!orderId || !['owner', 'kitchen'].includes(role)) return;
+      navigate(`/${role}?orderId=${encodeURIComponent(orderId)}`);
+    };
+    window.addEventListener('7sky:open-order', openOrder);
+    return () => window.removeEventListener('7sky:open-order', openOrder);
+  }, [navigate]);
   useEffect(() => {
     initializeMobileStaff().catch((error) => {
       console.error('[push] Unable to initialize notifications; staff can continue using the app:', error);
@@ -1301,13 +1310,14 @@ function WorkspaceSelection() {
 function ProtectedRoute({ user, role, children, sessionLoaded }) {
   const location = useLocation();
   if (!sessionLoaded) return <main className="workspace-page" role="status"><img className="workspace-logo" src={brandLogo} alt="7th Sky" /><p>Restoring your workspace…</p></main>;
-  if (!user || user.role !== role) return <Navigate to={`/login/${role}`} replace state={{ from: location.pathname }} />;
+  if (!user || user.role !== role) return <Navigate to={`/login/${role}`} replace state={{ from: `${location.pathname}${location.search}` }} />;
   return children;
 }
 
 function LoginPage({ setUser }) {
   const { role } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -1347,7 +1357,13 @@ function LoginPage({ setUser }) {
       registerStaffDevice().catch((error) => {
         console.error('[push] Unable to register this staff device:', error);
       });
-      navigate(role === 'owner' ? '/owner' : '/kitchen', { replace: true });
+      const dashboard = role === 'owner' ? '/owner' : '/kitchen';
+      const requestedPath = location.state?.from;
+      const destination = typeof requestedPath === 'string'
+        && (requestedPath === dashboard || requestedPath.startsWith(`${dashboard}?`))
+        ? requestedPath
+        : dashboard;
+      navigate(destination, { replace: true });
     } catch (loginError) {
       setError(loginError.message);
       setBusy(false);
@@ -1385,8 +1401,24 @@ function LoginPage({ setUser }) {
 }
 
 function KitchenPage({ orders, setOrders, token, error }) {
+  const location = useLocation();
   const [filter, setFilter] = useState('All');
   const [actionError, setActionError] = useState('');
+  const requestedOrderId = new URLSearchParams(location.search).get('orderId') || '';
+  const scrolledOrderRef = useRef('');
+  useEffect(() => {
+    if (!requestedOrderId) {
+      scrolledOrderRef.current = '';
+      return;
+    }
+    setFilter('All');
+    const target = document.getElementById(`order-${requestedOrderId}`);
+    const visitKey = `${location.key}:${requestedOrderId}`;
+    if (target && scrolledOrderRef.current !== visitKey) {
+      target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      scrolledOrderRef.current = visitKey;
+    }
+  }, [location.key, requestedOrderId, orders]);
   const filtered = orders.filter((order) => filter === 'All' || (filter === 'Active' ? order.status !== 'Completed' : order.status === 'Completed'));
   const updateStatus = async (id, status) => {
     const previousStatus = orders.find((order) => order.id === id)?.status;
@@ -1423,12 +1455,12 @@ function KitchenPage({ orders, setOrders, token, error }) {
         <span>{filtered.length} {filtered.length === 1 ? 'order' : 'orders'}</span>
       </div>
       {(actionError || error) && <p className="form-error" role="alert">{actionError || error}</p>}
-      <OrdersTable orders={filtered} onStatusChange={updateStatus} />
+      <OrdersTable orders={filtered} onStatusChange={updateStatus} highlightedOrderId={requestedOrderId} />
     </main>
   );
 }
 
-function OrdersTable({ orders, onStatusChange }) {
+function OrdersTable({ orders, onStatusChange, highlightedOrderId }) {
   const sortedOrders = [...orders].sort((first, second) => new Date(second.createdAt) - new Date(first.createdAt));
   if (!sortedOrders.length) return <div className="dashboard-empty"><SparkleIcon className="dashboard-empty-mark" /><h2>No orders yet</h2></div>;
   return (
@@ -1436,7 +1468,11 @@ function OrdersTable({ orders, onStatusChange }) {
       <table className="orders-table">
         <thead><tr><th>Order No.</th><th>Items</th><th>Order Type</th><th>Payment Status</th><th>{onStatusChange ? 'Update Status' : 'Status'}</th></tr></thead>
         <tbody>{sortedOrders.map((order) => (
-          <tr key={order.id}>
+          <tr
+            key={order.id}
+            id={`order-${order.id}`}
+            className={order.id === highlightedOrderId ? 'order-row-highlighted' : undefined}
+          >
             <td><strong>{order.orderNumber}</strong></td>
             <td>{order.items.map((item) => `${item.name} × ${item.quantity}`).join(', ')}</td>
             <td>{orderTypeLabel(order.orderType)}{order.orderType === 'dine-in' && order.table ? ` · Table ${order.table}` : ''}</td>
@@ -1452,16 +1488,35 @@ function OrdersTable({ orders, onStatusChange }) {
 }
 
 function OwnerPage({ orders, error, menu, setMenu, categories, tableCount, setTableCount }) {
+  const location = useLocation();
   const [tab, setTab] = useState('Overview');
   const [pendingAlarms, setPendingAlarms] = useState([]);
   const [alarmActionError, setAlarmActionError] = useState('');
   const [ringtoneBusy, setRingtoneBusy] = useState(false);
+  const requestedOrderId = new URLSearchParams(location.search).get('orderId') || '';
+  const scrolledOrderRef = useRef('');
+  useEffect(() => {
+    if (!requestedOrderId) {
+      scrolledOrderRef.current = '';
+      return;
+    }
+    setTab('Orders');
+    const target = document.getElementById(`order-${requestedOrderId}`);
+    const visitKey = `${location.key}:${requestedOrderId}`;
+    if (target && scrolledOrderRef.current !== visitKey) {
+      target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      scrolledOrderRef.current = visitKey;
+    }
+  }, [location.key, requestedOrderId, orders]);
   useEffect(() => {
     if (!isStaffApp()) return undefined;
     let active = true;
     const loadPending = () => readPendingOwnerOrders().then((pending) => {
       if (active) setPendingAlarms(pending);
-    }).catch(() => undefined);
+    }).catch((loadError) => {
+      console.error('[alarm] Unable to read pending owner orders:', loadError);
+      if (active) setAlarmActionError('Unable to read the active alarm state. Please restart the staff app.');
+    });
     loadPending();
     const timer = window.setInterval(loadPending, 1500);
     return () => {
@@ -1469,9 +1524,9 @@ function OwnerPage({ orders, error, menu, setMenu, categories, tableCount, setTa
       window.clearInterval(timer);
     };
   }, []);
-  const stopAlarm = async (orderId) => {
+  const stopAlarm = async () => {
     try {
-      const pending = await acknowledgeOwnerOrder(orderId);
+      const pending = await stopOwnerAlarm();
       setPendingAlarms(pending);
       setAlarmActionError('');
     } catch (actionError) {
@@ -1531,13 +1586,23 @@ function OwnerPage({ orders, error, menu, setMenu, categories, tableCount, setTa
   return (
     <main className="page-shell dashboard-page owner-page">
       <div className="dashboard-heading"><div><span className="eyebrow">7TH SKY · OWNER PORTAL</span><h1>Restaurant <em>overview.</em></h1><p>Orders, menu and table setup.</p></div><span className="device-pill">LIVE</span></div>
-      {pendingAlarms.map((order) => (
-        <section className="owner-panel" role="alert" key={order.id}>
-          <span className="eyebrow">NEW ORDER ALARM</span>
-          <h2>{order.orderNumber}</h2>
-          <button type="button" className="button button-dark" onClick={() => stopAlarm(order.id)}>STOP / ACKNOWLEDGE</button>
+      {pendingAlarms.length > 0 && (
+        <section className="owner-panel owner-alarm-active" role="alert" aria-label="Active new order alarm">
+          <div className="owner-alarm-heading">
+            <span className="eyebrow">ALARM ACTIVE · {pendingAlarms.length} PENDING {pendingAlarms.length === 1 ? 'ORDER' : 'ORDERS'}</span>
+            <h2>New order needs your attention.</h2>
+          </div>
+          <ul className="owner-alarm-orders">
+            {pendingAlarms.map((order) => (
+              <li key={order.id}>
+                <strong>{order.orderNumber || order.id}</strong>
+                <span>{[order.orderAmount ? formatRupees(Number(order.orderAmount)) : '', order.orderType ? orderTypeLabel(order.orderType) : ''].filter(Boolean).join(' · ') || 'New order'}</span>
+              </li>
+            ))}
+          </ul>
+          <button type="button" className="button button-dark owner-stop-alarm" onClick={stopAlarm}>STOP ALARM</button>
         </section>
-      ))}
+      )}
       {alarmActionError && <p className="form-error" role="alert">{alarmActionError}</p>}
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="tabs owner-tabs" role="tablist">
@@ -1555,12 +1620,12 @@ function OwnerPage({ orders, error, menu, setMenu, categories, tableCount, setTa
           <PeakHoursChart orders={orders} />
         </section>
         <section className="owner-overview-grid">
-          <div className="owner-panel owner-recent-orders"><span className="eyebrow">RECENT ORDERS</span><h2>On the books</h2><OrdersTable orders={orders.slice(0, 5)} /></div>
+          <div className="owner-panel owner-recent-orders"><span className="eyebrow">RECENT ORDERS</span><h2>On the books</h2>          <OrdersTable orders={orders.slice(0, 5)} /></div>
           <div className="owner-panel"><span className="eyebrow">MOST ORDERED</span><h2>People love</h2>{popular.length ? popular.map(([name, count], index) => <div className="popular-row" key={name}><span>0{index + 1}</span><strong>{name}</strong><span>{count} {count === 1 ? 'order' : 'orders'}</span></div>) : <p className="muted-copy">Popular dishes will appear after the first order.</p>}</div>
         </section>
       </>}
       {tab === 'Orders' && <section className="owner-panel order-table-panel"><div className="panel-title-row"><div><span className="eyebrow">ORDER HISTORY</span><h2>Every good thing, logged.</h2></div><div className="filter-group"><label className="filter-select">Date <select value={dateFilter} onChange={(event) => setDateFilter(event.target.value)}>{['All time', 'Today', 'Last 7 days'].map((date) => <option key={date}>{date}</option>)}</select></label><label className="filter-select">Status <select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>{['All', ...allStatuses].map((status) => <option key={status}>{status}</option>)}</select></label></div></div>
-        <OrdersTable orders={filteredOrders} />
+        <OrdersTable orders={filteredOrders} highlightedOrderId={requestedOrderId} />
       </section>}
       {tab === 'Menu' && <section className="owner-panel owner-menu-panel"><div className="panel-title-row"><div><span className="eyebrow">OUR MENU</span><h2>Keep the good things coming.</h2></div><button className="button button-dark" onClick={openNew}>Add dish <span>+</span></button></div>
         <div className="category-management"><span className="eyebrow">MENU CATEGORIES</span><div className="category-chips">{categories.map((category) => <span key={category}>{category}</span>)}</div></div>

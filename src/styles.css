@@ -366,6 +366,13 @@ button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visib
 .workspace-back:hover { color: #fff1d4; }
 .alarm-settings-panel { max-width: 760px; }
 .alarm-settings-panel .button { margin-top: 22px; }
+.owner-alarm-active { border-color: #d4a24c; background: linear-gradient(120deg, rgba(212,162,76,.14), rgba(31,24,20,.96)); }
+.owner-alarm-heading h2 { margin: 8px 0 0; font: 500 clamp(24px, 3vw, 34px)/1.15 var(--serif); }
+.owner-alarm-orders { display: grid; gap: 10px; margin: 20px 0 0; padding: 0; list-style: none; }
+.owner-alarm-orders li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 18px; padding: 12px 0; border-top: 1px solid var(--line); }
+.owner-alarm-orders li span { color: #d1c4b3; }
+.owner-stop-alarm { min-width: 180px; margin-top: 18px; border-color: #d4a24c; background: #d4a24c; color: #100d0b; font-weight: 800; }
+.owner-stop-alarm:hover { background: #f0c66f; }
 
 .dashboard-page { max-width: 1500px; padding-top: 58px; }
 .dashboard-heading { display: flex; justify-content: space-between; align-items: flex-end; gap: 22px; margin-bottom: 31px; }
@@ -1495,6 +1502,7 @@ body {
 .orders-table td:nth-child(2) { min-width: 240px; line-height: 1.55; }
 .orders-table tbody tr { transition: background .2s ease; }
 .orders-table tbody tr:hover { background: rgba(212, 162, 76, .08); }
+.orders-table tbody tr.order-row-highlighted { outline: 1px solid rgba(240, 198, 111, .85); outline-offset: -1px; background: rgba(212, 162, 76, .18); }
 .orders-table tbody tr:last-child td { border-bottom: 0; }
 .orders-table td strong { color: var(--cream); }
 .payment-chip { display: inline-flex; padding: 6px 9px; border: 1px solid rgba(212, 162, 76, .42); border-radius: 999px; color: #f5d992; background: rgba(122, 31, 43, .24); font-size: 12px; font-weight: 700; white-space: nowrap; }

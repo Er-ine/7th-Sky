@@ -213,12 +213,17 @@ async function notifyRegisteredDevices(order, eventType) {
     return;
   }
   if (!admin.apps.length) {
-    admin.initializeApp({
-      credential: serviceAccount
-        ? admin.credential.cert(JSON.parse(serviceAccount))
-        : admin.credential.applicationDefault(),
-      ...(process.env.FIREBASE_PROJECT_ID ? { projectId: process.env.FIREBASE_PROJECT_ID } : {}),
-    });
+    try {
+      admin.initializeApp({
+        credential: serviceAccount
+          ? admin.credential.cert(JSON.parse(serviceAccount))
+          : admin.credential.applicationDefault(),
+        ...(process.env.FIREBASE_PROJECT_ID ? { projectId: process.env.FIREBASE_PROJECT_ID } : {}),
+      });
+    } catch (error) {
+      console.error('[fcm] Firebase Admin initialization failed:', error.message);
+      return;
+    }
   }
   const roles = ['owner', 'kitchen'];
   const eventKey = eventType === 'created' ? 'created' : `status:${order.status}`;
@@ -234,24 +239,40 @@ async function notifyRegisteredDevices(order, eventType) {
         VALUES (?, ?, ?, ?)
       `).run(order.id, device.token, eventKey, new Date().toISOString());
       if (inserted.changes !== 1) continue;
-      const title = eventType === 'created' ? 'New 7th Sky order' : 'Order status updated';
+      const title = eventType === 'created'
+        ? 'New Order Received — 7th Sky'
+        : 'Order Update — 7th Sky';
+      const orderDetails = [
+        `Order ID: ${order.orderNumber}`,
+        Number.isFinite(Number(order.subtotal)) ? `Amount: ₹${order.subtotal}` : '',
+        order.orderType ? `Type: ${order.orderType}` : '',
+      ].filter(Boolean).join(' · ');
       const body = eventType === 'created'
-        ? `${order.orderNumber} - ${order.orderType} - ₹${order.subtotal}`
-        : `${order.orderNumber} is now ${order.status}`;
+        ? `A new order has been placed. Tap to view order details. ${orderDetails}`
+        : `${order.orderNumber} is now ${order.status}.`;
       const ownerAlarm = role === 'owner' && eventType === 'created';
       const message = {
         token: device.token,
         data: {
           orderId: String(order.id),
           orderNumber: String(order.orderNumber),
+          orderAmount: String(order.subtotal ?? ''),
+          orderType: String(order.orderType ?? ''),
           status: String(order.status),
           eventType,
+          recipientRole: role,
           alarm: ownerAlarm ? 'repeat' : 'none',
         },
         android: {
           priority: 'high',
           ...(!ownerAlarm ? {
-            notification: { channelId: '7th-sky-orders', title, body, sound: 'default' },
+            notification: {
+              channelId: '7th-sky-orders',
+              title,
+              body,
+              sound: 'default',
+              tag: `7sky-order-${order.id}`,
+            },
           } : {}),
         },
         apns: {
@@ -434,12 +455,17 @@ app.post('/api/login', route((req, res) => {
 
 app.post('/api/staff/devices', requireRole('kitchen', 'owner'), route((req, res) => {
   const token = String(req.body?.token || '').trim().slice(0, 4096);
+  const previousToken = String(req.body?.previousToken || '').trim().slice(0, 4096);
   const platform = String(req.body?.platform || '').trim().slice(0, 20);
   if (!token || !['android', 'ios'].includes(platform)) {
     res.status(400).json({ error: 'A valid device token and platform are required.' });
     return;
   }
-  upsertDevice.run(req.session.username, req.session.role, platform, token, new Date().toISOString());
+  const updatedAt = new Date().toISOString();
+  db.transaction(() => {
+    if (previousToken && previousToken !== token) deleteDevice.run(previousToken);
+    upsertDevice.run(req.session.username, req.session.role, platform, token, updatedAt);
+  })();
   res.status(204).end();
 }));
 

@@ -69,6 +69,17 @@ export async function readPendingOwnerOrders() {
   }
 }
 
+export async function chooseOwnerAlarmRingtone() {
+  if (Capacitor.getPlatform() !== 'android') return null;
+  try {
+    const result = await OwnerAlarm.chooseRingtone();
+    return result?.uri ? String(result.uri) : null;
+  } catch (error) {
+    console.error('[alarm] Unable to choose owner alarm ringtone:', error);
+    throw error;
+  }
+}
+
 export async function registerStaffDevice() {
   const platform = Capacitor.getPlatform();
   if (!['android', 'ios'].includes(platform)) return;
@@ -103,8 +114,8 @@ export async function initializeMobileStaff() {
   if (!Capacitor.isNativePlatform() || !['android', 'ios'].includes(platform)) return;
 
   if (platform === 'android') {
-    const firebaseConfigured = await OwnerAlarm.isFirebaseConfigured();
-    if (!firebaseConfigured) {
+    const firebaseResult = await OwnerAlarm.isFirebaseConfigured();
+    if (!firebaseResult?.configured) {
       console.warn('[push] Android push registration skipped: add the Firebase Android configuration at android/app/google-services.json.');
       return;
     }

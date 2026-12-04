@@ -14,6 +14,7 @@ import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 import android.util.Log;
 
 import androidx.core.app.NotificationCompat;
@@ -25,6 +26,7 @@ public class OwnerAlarmService extends Service {
     public static final String CHANNEL_ID = "7th-sky-owner-alarm";
     private static final String PREFS = "CapacitorStorage";
     private static final String PENDING_KEY = "7sky-owner-pending-orders";
+    private static final String RINGTONE_KEY = "7sky-owner-alarm-ringtone";
     private static final String ACTION_REFRESH = "com.seventhsky.restaurant.REFRESH_OWNER_ALARM";
     private static final int NOTIFICATION_ID = 7001;
 
@@ -111,7 +113,7 @@ public class OwnerAlarmService extends Service {
         super.onCreate();
         NotificationManager manager = getSystemService(NotificationManager.class);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && manager != null) {
-            Uri sound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
+            Uri sound = configuredRingtone();
             NotificationChannel channel = new NotificationChannel(
                     CHANNEL_ID,
                     "Owner new-order alarm",
@@ -142,11 +144,12 @@ public class OwnerAlarmService extends Service {
     private void startAlarm() {
         MediaPlayer player = new MediaPlayer();
         try {
+            player.setWakeMode(getApplicationContext(), PowerManager.PARTIAL_WAKE_LOCK);
             player.setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_ALARM)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                     .build());
-            player.setDataSource(this, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM));
+            player.setDataSource(this, configuredRingtone());
             player.setLooping(true);
             player.setOnPreparedListener(preparedPlayer -> {
                 if (alarmPlayer == preparedPlayer) preparedPlayer.start();
@@ -164,6 +167,13 @@ public class OwnerAlarmService extends Service {
             alarmPlayer = null;
             Log.e("OwnerAlarmService", "Could not initialize owner alarm audio.", error);
         }
+    }
+
+    private Uri configuredRingtone() {
+        String saved = getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(RINGTONE_KEY, "");
+        return saved.isEmpty()
+                ? RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                : Uri.parse(saved);
     }
 
     private JSONArray readPendingOrders() {

@@ -1,18 +1,66 @@
 package com.seventhsky.restaurant;
 
-import android.content.Intent;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.Intent;
+import android.media.RingtoneManager;
+import android.net.Uri;
+import android.app.Activity;
+
+import androidx.activity.result.ActivityResult;
 
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
 import org.json.JSONArray;
 
 @CapacitorPlugin(name = "OwnerAlarm")
 public class OwnerAlarmPlugin extends Plugin {
+    @PluginMethod
+    public void chooseRingtone(PluginCall call) {
+        Intent intent = new Intent(RingtoneManager.ACTION_RINGTONE_PICKER);
+        intent.putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALARM);
+        intent.putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, "Choose new-order alarm ringtone");
+        intent.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, true);
+        intent.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true);
+
+        SharedPreferences preferences = getContext().getSharedPreferences("CapacitorStorage", Context.MODE_PRIVATE);
+        String saved = preferences.getString("7sky-owner-alarm-ringtone", "");
+        if (!saved.isEmpty()) {
+            intent.putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, Uri.parse(saved));
+        }
+        startActivityForResult(call, intent, "ringtonePickerResult");
+    }
+
+    @ActivityCallback
+    private void ringtonePickerResult(PluginCall call, ActivityResult result) {
+        if (call == null) return;
+        Intent data = result.getData();
+        if (result.getResultCode() != Activity.RESULT_OK || data == null) {
+            call.resolve(new com.getcapacitor.JSObject());
+            return;
+        }
+        Uri uri = data.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI);
+        if (uri == null) {
+            SharedPreferences preferences = getContext().getSharedPreferences("CapacitorStorage", Context.MODE_PRIVATE);
+            if (!preferences.edit().remove("7sky-owner-alarm-ringtone").commit()) {
+                call.reject("Unable to clear the saved alarm ringtone.");
+                return;
+            }
+            call.resolve(new com.getcapacitor.JSObject());
+            return;
+        }
+        SharedPreferences preferences = getContext().getSharedPreferences("CapacitorStorage", Context.MODE_PRIVATE);
+        if (!preferences.edit().putString("7sky-owner-alarm-ringtone", uri.toString()).commit()) {
+            call.reject("Unable to save the selected alarm ringtone.");
+            return;
+        }
+        call.resolve(new com.getcapacitor.JSObject().put("uri", uri.toString()));
+    }
+
     @PluginMethod
     public void isFirebaseConfigured(PluginCall call) {
         int resourceId = getContext().getResources().getIdentifier(

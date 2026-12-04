@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import QRCode from 'qrcode';
 import { api } from './api.js';
-import { acknowledgeOwnerOrder, initializeMobileStaff, readPendingOwnerOrders, readSecureSession, registerStaffDevice, writeSecureSession } from './mobile.js';
+import { acknowledgeOwnerOrder, chooseOwnerAlarmRingtone, initializeMobileStaff, readPendingOwnerOrders, readSecureSession, registerStaffDevice, writeSecureSession } from './mobile.js';
 import { brandLogo, formatRupees, heroSlides, initialCategories, initialMenu, readStorage, uploadedMenuImageReplacements, writeStorage } from './data.js';
 
 const isStaffApp = () => Boolean(window.Capacitor?.isNativePlatform?.());
@@ -47,6 +47,15 @@ function statusClass(status) {
 
 function newAttemptId() {
   return window.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function normalizeStaffSession(result) {
+  const session = result?.user && typeof result.user === 'object' ? result.user : result;
+  const role = session?.role;
+  const token = typeof session?.token === 'string' ? session.token : '';
+  const username = typeof session?.username === 'string' ? session.username : '';
+  if (!token || !username || !['owner', 'kitchen'].includes(role)) return null;
+  return { role, username, token };
 }
 
 function paymentMethodLabel(method, orderType) {
@@ -241,13 +250,19 @@ function App() {
     });
     if (isStaffApp()) {
       readSecureSession().then((session) => {
-        if (session?.token) {
-          setUser(session);
+        const restored = normalizeStaffSession(session);
+        if (restored) {
+          setUser(restored);
           registerStaffDevice().catch((error) => {
             console.error('[push] Unable to register this staff device:', error);
           });
+        } else {
+          setUser(null);
+          writeSecureSession(null).catch(() => undefined);
         }
-      }).catch(() => undefined);
+      }).catch(() => {
+        setUser(null);
+      }).finally(() => setStaffSessionLoaded(true));
     }
   }, []);
   const [menu, setMenu] = useState(loadMenu);
@@ -276,6 +291,7 @@ function App() {
     const saved = readStorage('7sky-user', null);
     return saved?.token ? saved : null;
   });
+  const [staffSessionLoaded, setStaffSessionLoaded] = useState(() => !isStaffApp());
   const [toast, setToast] = useState('');
   const [cartPulse, setCartPulse] = useState(false);
   const toastTimeout = useRef(0);
@@ -462,10 +478,14 @@ function App() {
   };
   const isHome = location.pathname === '/';
   const isDashboard = location.pathname === '/kitchen' || location.pathname === '/owner';
-  const isOperations = isDashboard || location.pathname === '/login/kitchen' || location.pathname === '/login/owner';
+  const isLogin = location.pathname === '/login/kitchen' || location.pathname === '/login/owner';
+  const isWorkspaceSelection = isStaffApp() && location.pathname === '/staff';
+  const isOperations = isDashboard || isLogin || isWorkspaceSelection;
   const siteHeader = isHome
     ? <HomeHeader itemCount={itemCount} user={user} onLogout={logout} table={table} cartPulse={cartPulse} />
-    : isOperations
+    : isLogin || isWorkspaceSelection
+      ? null
+      : isOperations
       ? <DashboardHeader user={user} onLogout={logout} />
       : <InnerPageHeader itemCount={itemCount} user={user} onLogout={logout} table={table} cartPulse={cartPulse} />;
   const siteFooter = isHome ? <HomeFooter /> : isOperations ? null : <InnerPageFooter />;
@@ -531,7 +551,7 @@ function App() {
           <Route
             path="/kitchen"
             element={
-              <ProtectedRoute user={user} role="kitchen">
+              <ProtectedRoute user={user} role="kitchen" sessionLoaded={staffSessionLoaded}>
                 <KitchenPage orders={orders} setOrders={setOrders} token={user?.token} error={ordersError} />
               </ProtectedRoute>
             }
@@ -539,12 +559,12 @@ function App() {
           <Route
             path="/owner"
             element={
-              <ProtectedRoute user={user} role="owner">
+              <ProtectedRoute user={user} role="owner" sessionLoaded={staffSessionLoaded}>
                 <OwnerPage orders={orders} error={ordersError} menu={menu} setMenu={setMenu} categories={menuCategories} tableCount={tableCount} setTableCount={setTableCount} />
               </ProtectedRoute>
             }
           />
-          <Route path="/staff" element={<StaffRoleEntry user={user} />} />
+          <Route path="/staff" element={<StaffRoleEntry user={user} sessionLoaded={staffSessionLoaded} />} />
         </>}
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
@@ -1237,13 +1257,50 @@ function TrackLookupPage() {
   );
 }
 
-function StaffRoleEntry({ user }) {
-  if (!user?.token) return <Navigate to="/login/kitchen" replace />;
-  return <Navigate to={user.role === 'owner' ? '/owner' : '/kitchen'} replace />;
+function StaffRoleEntry({ user, sessionLoaded }) {
+  if (!sessionLoaded) return <main className="workspace-page" role="status"><img className="workspace-logo" src={brandLogo} alt="7th Sky" /><p>Restoring your workspace…</p></main>;
+  if (normalizeStaffSession(user)) {
+    return <Navigate to={user.role === 'owner' ? '/owner' : '/kitchen'} replace />;
+  }
+  return <WorkspaceSelection />;
 }
 
-function ProtectedRoute({ user, role, children }) {
+function WorkspaceSelection() {
+  const navigate = useNavigate();
+  return (
+    <main className="workspace-page">
+      <div className="workspace-shell">
+        <header className="workspace-header">
+          <img className="workspace-logo" src={brandLogo} alt="7th Sky" />
+          <div>
+            <span className="eyebrow">7TH SKY STAFF</span>
+            <h1>Welcome to <em>your workspace.</em></h1>
+          </div>
+        </header>
+        <div className="workspace-grid">
+          <button type="button" className="workspace-card workspace-owner" onClick={() => navigate('/login/owner')}>
+            <span className="workspace-card-index">01</span>
+            <span className="eyebrow">OWNER DESK</span>
+            <h2>Restaurant command center</h2>
+            <p>Manage restaurant operations, orders, notifications, and analytics.</p>
+            <span className="workspace-enter">Enter Owner Desk <ArrowIcon direction="right" /></span>
+          </button>
+          <button type="button" className="workspace-card workspace-kitchen" onClick={() => navigate('/login/kitchen')}>
+            <span className="workspace-card-index">02</span>
+            <span className="eyebrow">KITCHEN DESK</span>
+            <h2>Service starts here</h2>
+            <p>View incoming orders and manage kitchen order preparation.</p>
+            <span className="workspace-enter">Enter Kitchen Desk <ArrowIcon direction="right" /></span>
+          </button>
+        </div>
+      </div>
+    </main>
+  );
+}
+
+function ProtectedRoute({ user, role, children, sessionLoaded }) {
   const location = useLocation();
+  if (!sessionLoaded) return <main className="workspace-page" role="status"><img className="workspace-logo" src={brandLogo} alt="7th Sky" /><p>Restoring your workspace…</p></main>;
   if (!user || user.role !== role) return <Navigate to={`/login/${role}`} replace state={{ from: location.pathname }} />;
   return children;
 }
@@ -1277,9 +1334,16 @@ function LoginPage({ setUser }) {
     }
     setBusy(true);
     try {
-      const session = await api('/api/login', { method: 'POST', body: { username: username.trim(), password, role } });
-      setUser({ username: session.username, role: session.role, token: session.token });
-      await writeSecureSession({ username: session.username, role: session.role, token: session.token }).catch(() => undefined);
+      const response = await api('/api/login', { method: 'POST', body: { username: username.trim(), password, role } });
+      const session = normalizeStaffSession(response);
+      if (!session) {
+        throw new Error('The server returned an incomplete sign-in response. Please try again.');
+      }
+      if (session.role !== role) {
+        throw new Error(`This account is not authorized for the ${role === 'owner' ? 'Owner' : 'Kitchen'} Desk.`);
+      }
+      setUser(session);
+      await writeSecureSession(session).catch(() => undefined);
       registerStaffDevice().catch((error) => {
         console.error('[push] Unable to register this staff device:', error);
       });
@@ -1311,6 +1375,7 @@ function LoginPage({ setUser }) {
           {error && <p className="form-error" role="alert">{error}</p>}
           <button className="button button-dark full-button" disabled={busy}>{busy ? 'Checking…' : `Enter ${role} portal`} <ArrowIcon /></button>
         </form>
+        <button type="button" className="workspace-back" onClick={() => navigate('/staff')}>← Change workspace</button>
         <div className="credential-hint"><strong>Restaurant team access</strong><span>Contact your administrator for account details.</span></div>
         {notice && <span role="status">{notice}</span>}
         </section>
@@ -1390,6 +1455,7 @@ function OwnerPage({ orders, error, menu, setMenu, categories, tableCount, setTa
   const [tab, setTab] = useState('Overview');
   const [pendingAlarms, setPendingAlarms] = useState([]);
   const [alarmActionError, setAlarmActionError] = useState('');
+  const [ringtoneBusy, setRingtoneBusy] = useState(false);
   useEffect(() => {
     if (!isStaffApp()) return undefined;
     let active = true;
@@ -1411,6 +1477,17 @@ function OwnerPage({ orders, error, menu, setMenu, categories, tableCount, setTa
     } catch (actionError) {
       console.error('[alarm] Unable to acknowledge owner order alarm:', actionError);
       setAlarmActionError('Unable to stop the alarm. Please try again or use STOP on its notification.');
+    }
+  };
+  const chooseRingtone = async () => {
+    setRingtoneBusy(true);
+    setAlarmActionError('');
+    try {
+      await chooseOwnerAlarmRingtone();
+    } catch (actionError) {
+      setAlarmActionError(actionError.message || 'Unable to open ringtone settings.');
+    } finally {
+      setRingtoneBusy(false);
     }
   };
   const [statusFilter, setStatusFilter] = useState('All');
@@ -1464,7 +1541,7 @@ function OwnerPage({ orders, error, menu, setMenu, categories, tableCount, setTa
       {alarmActionError && <p className="form-error" role="alert">{alarmActionError}</p>}
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="tabs owner-tabs" role="tablist">
-        {['Overview', 'Orders', 'Menu', 'Tables & QR'].map((item) => <button key={item} role="tab" aria-selected={tab === item} className={tab === item ? 'active' : ''} onClick={() => setTab(item)}>{item}</button>)}
+        {['Overview', 'Orders', 'Menu', 'Tables & QR', 'Alarm'].map((item) => <button key={item} role="tab" aria-selected={tab === item} className={tab === item ? 'active' : ''} onClick={() => setTab(item)}>{item}</button>)}
       </div>
       {tab === 'Overview' && <>
         <div className="stats-grid">
@@ -1518,6 +1595,14 @@ function OwnerPage({ orders, error, menu, setMenu, categories, tableCount, setTa
           return <article className="table-qr-card" key={number}><h3>Table {number}</h3><QrCodeImage value={url.toString()} label={`Table ${number}`} /><code>{url.toString()}</code></article>;
         })}</div>
         <button type="button" className="button button-dark qr-print-button" onClick={() => window.print()}>Print table codes</button>
+      </section>}
+      {tab === 'Alarm' && <section className="owner-panel alarm-settings-panel">
+        <div className="panel-title-row"><div><span className="eyebrow">NEW-ORDER ALARM</span><h2>Never miss a fresh order.</h2></div></div>
+        <p className="muted-copy">The Owner alarm repeats until it is acknowledged. Notification permission and Android battery settings must allow background alerts.</p>
+        <button type="button" className="button button-dark" disabled={ringtoneBusy || !isStaffApp()} onClick={chooseRingtone}>
+          {ringtoneBusy ? 'Opening ringtone picker…' : 'Choose alarm ringtone'}
+        </button>
+        {!isStaffApp() && <p className="muted-copy">Ringtone selection is available in the installed Android app.</p>}
       </section>}
     </main>
   );
